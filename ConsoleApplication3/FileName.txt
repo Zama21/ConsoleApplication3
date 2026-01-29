@@ -1,0 +1,266 @@
+// ===============================
+// File: SharedData.h
+// ===============================
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+
+// Структура данных, размещаемая в общей памяти
+// Только POD, без динамики — важно для детерминизма
+struct SharedData
+{
+    std::atomic<uint32_t> sequence;   // номер пакета
+    double value1;
+    double value2;
+};
+
+// ===============================
+// File: RtSharedMemory.h
+// ===============================
+#pragma once
+
+#include "SharedData.h"
+#include <rtapi.h>     // RTX API
+#include <cstring>
+
+class RtSharedMemory
+{
+public:
+    RtSharedMemory()
+        : m_mem(nullptr)
+    {
+    }
+
+    bool create()
+    {
+        // В RTX можно просто использовать статическую память
+        // либо RtCreateSharedMemory — здесь используем обычную
+        m_mem = reinterpret_cast<SharedData*>(RtAllocateLockedMemory(sizeof(SharedData)));
+        if (!m_mem)
+            return false;
+
+        std::memset(m_mem, 0, sizeof(SharedData));
+        return true;
+    }
+
+    SharedData* get()
+    {
+        return m_mem;
+    }
+
+    ~RtSharedMemory()
+    {
+        if (m_mem)
+            RtFreeLockedMemory(m_mem);
+    }
+
+private:
+    SharedData* m_mem;
+};
+
+// ===============================
+// File: RtComputeThread.h
+// ===============================
+#pragma once
+
+#include "RtSharedMemory.h"
+#include <rtapi.h>
+
+class RtComputeThread
+{
+public:
+    explicit RtComputeThread(SharedData* data)
+        : m_data(data)
+    {
+    }
+
+    static void RTFCNDCL threadProc(void* context)
+    {
+        auto* self = static_cast<RtComputeThread*>(context);
+        self->run();
+    }
+
+    void start()
+    {
+        RT_THREAD_HANDLE hThread = nullptr;
+        RtCreateThread(&hThread,
+                       0,
+                       RT_PRIORITY_TIME_CRITICAL,
+                       threadProc,
+                       this,
+                       0,
+                       nullptr);
+    }
+
+private:
+    void run()
+    {
+        uint32_t seq = 0;
+
+        // Жёсткий цикл реального времени
+        while (true)
+        {
+            // Пример детерминированных вычислений
+            double v1 = static_cast<double>(seq) * 0.1;
+            double v2 = v1 * 2.0;
+
+            // Запись в общую память
+            m_data->value1 = v1;
+            m_data->value2 = v2;
+            m_data->sequence.store(seq, std::memory_order_release);
+
+            ++seq;
+
+            // Точный период 1 мс
+            RtSleep(1);
+        }
+    }
+
+    SharedData* m_data;
+};
+
+// ===============================
+// File: UdpSender.h
+// ===============================
+#pragma once
+
+#include "SharedData.h"
+#include <rtapi.h>
+#include <rtsockets.h>
+
+class UdpSender
+{
+public:
+    UdpSender()
+        : m_socket(RT_INVALID_SOCKET)
+    {
+    }
+
+    bool init(const char* ip, uint16_t port)
+    {
+        m_socket = RtSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (m_socket == RT_INVALID_SOCKET)
+            return false;
+
+        RtZeroMemory(&m_addr, sizeof(m_addr));
+        m_addr.sin_family = AF_INET;
+        m_addr.sin_port = RtHtons(port);
+        m_addr.sin_addr.S_un.S_addr = RtInetAddr(ip);
+
+        return true;
+    }
+
+    void send(const SharedData& data)
+    {
+        RtSendTo(m_socket,
+                 reinterpret_cast<const char*>(&data),
+                 sizeof(SharedData),
+                 0,
+                 reinterpret_cast<sockaddr*>(&m_addr),
+                 sizeof(m_addr));
+    }
+
+    ~UdpSender()
+    {
+        if (m_socket != RT_INVALID_SOCKET)
+            RtCloseSocket(m_socket);
+    }
+
+private:
+    RT_SOCKET m_socket;
+    sockaddr_in m_addr;
+};
+
+// ===============================
+// File: RtNetworkThread.h
+// ===============================
+#pragma once
+
+#include "UdpSender.h"
+#include <rtapi.h>
+
+class RtNetworkThread
+{
+public:
+    RtNetworkThread(SharedData* data, UdpSender* sender)
+        : m_data(data)
+        , m_sender(sender)
+        , m_lastSeq(0)
+    {
+    }
+
+    static void RTFCNDCL threadProc(void* context)
+    {
+        auto* self = static_cast<RtNetworkThread*>(context);
+        self->run();
+    }
+
+    void start()
+    {
+        RT_THREAD_HANDLE hThread = nullptr;
+        RtCreateThread(&hThread,
+                       0,
+                       RT_PRIORITY_HIGH,
+                       threadProc,
+                       this,
+                       0,
+                       nullptr);
+    }
+
+private:
+    void run()
+    {
+        while (true)
+        {
+            uint32_t seq = m_data->sequence.load(std::memory_order_acquire);
+            if (seq != m_lastSeq)
+            {
+                m_sender->send(*m_data);
+                m_lastSeq = seq;
+            }
+
+            // Период 1 мс
+            RtSleep(1);
+        }
+    }
+
+    SharedData* m_data;
+    UdpSender* m_sender;
+    uint32_t m_lastSeq;
+};
+
+// ===============================
+// File: main.cpp
+// ===============================
+#include "RtSharedMemory.h"
+#include "RtComputeThread.h"
+#include "RtNetworkThread.h"
+#include "UdpSender.h"
+#include <rtapi.h>
+
+int main()
+{
+    // Инициализация RTX
+    RtSetProcessAffinityMask(RtCurrentProcess(), 0x1);
+
+    RtSharedMemory sharedMem;
+    if (!sharedMem.create())
+        return -1;
+
+    UdpSender sender;
+    if (!sender.init("192.168.0.10", 5000))
+        return -1;
+
+    RtComputeThread computeThread(sharedMem.get());
+    RtNetworkThread networkThread(sharedMem.get(), &sender);
+
+    computeThread.start();
+    networkThread.start();
+
+    // Главный поток тоже RT, просто живёт
+    while (true)
+        RtSleep(1000);
+
+    return 0;
+}
